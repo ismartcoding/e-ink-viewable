@@ -718,7 +718,7 @@ test('CONTRAST style: hover/focus/active go white — a dark site hover paint ca
         s + ':hover,\\s*'
         + s + ':focus,\\s*'
         + s + ':focus-visible,\\s*'
-        + s + ':active\\s*{\\s*background:\\s*#fff !important;\\s*}'))
+        + s + ':active\\s*{\\s*background-color:\\s*#fff !important;\\s*}'))
 })
 
 test('hover: transition delay counts into the re-check time', () => {
@@ -869,12 +869,57 @@ test('backgrounds: painted ones go white, transparent ones stay clear', () => {
     pass.scanTree(makeRoot(dark, [dark, overlay, gradient, clear]))
     scheduler.runAll()
 
-    // the shorthand write also clears images/gradients on painted elements
-    assert.deepEqual(recorder.props(dark), { background: '#fff' })
-    assert.deepEqual(recorder.props(overlay), { background: '#fff' })
-    assert.deepEqual(recorder.props(gradient), { background: '#fff' })
+    // Gradients clear separately; solid colors never reset image icons.
+    assert.deepEqual(recorder.props(dark), { 'background-color': '#fff' })
+    assert.deepEqual(recorder.props(overlay), { 'background-color': '#fff' })
+    assert.deepEqual(recorder.props(gradient), { 'background-color': '#fff', 'background-image': 'none' })
     assert.deepEqual(recorder.props(clear), {}) // no background forced on clear elements
     assert.equal(recorder.writes().filter(w => w[1] === clear).length, 0)
+})
+
+test('backgrounds: Gmail toolbar image icons survive contrast scanning and class changes', () => {
+    const { recorder, scheduler, table, pass } = borderSetup()
+    const icon = el(recorder, 'div')
+    const image = 'url("toolbar-icons.png")'
+    table.set(icon, style({ backgroundImage: image }))
+    pass.scanTree(makeRoot(icon, [icon]))
+    scheduler.runAll()
+    assert.deepEqual(recorder.props(icon), { 'background-color': '#fff' })
+
+    table.set(icon, style({ backgroundColor: 'rgb(30, 30, 30)', backgroundImage: image }))
+    pass.onMutations([{ type: 'attributes', target: icon }])
+    scheduler.runAll()
+    assert.deepEqual(recorder.props(icon), { 'background-color': '#fff' })
+})
+
+test('backgrounds: a toolbar icon arriving after a solid background is not reset', () => {
+    const { recorder, scheduler, table, pass } = borderSetup()
+    const icon = el(recorder, 'div')
+    table.set(icon, style({ backgroundColor: 'rgb(30, 30, 30)' }))
+    pass.scanTree(makeRoot(icon, [icon]))
+    scheduler.runAll()
+    assert.deepEqual(recorder.props(icon), { 'background-color': '#fff' })
+})
+
+test('backgrounds: switching a gradient to an image removes the stale image reset', () => {
+    const { recorder, scheduler, table, pass } = borderSetup()
+    const icon = el(recorder, 'div')
+    table.set(icon, style({ backgroundImage: 'linear-gradient(#123, #456)' }))
+    pass.scanTree(makeRoot(icon, [icon]))
+    scheduler.runAll()
+    assert.deepEqual(recorder.props(icon), { 'background-color': '#fff', 'background-image': 'none' })
+
+    table.set(icon, style({ backgroundImage: 'url("toolbar-icons.png")' }))
+    pass.onMutations([{ type: 'attributes', target: icon }])
+    scheduler.runAll()
+    assert.deepEqual(recorder.props(icon), { 'background-color': '#fff' })
+    assert.ok(recorder.removals().some(r => r[1] === icon && r[2] === 'background-image'))
+})
+
+test('CONTRAST style: interaction backgrounds preserve toolbar image icons', () => {
+    const interaction = Engine.CONTRAST_TEXT.match(/[^{}]*:active\s*{([^}]*)}/)[1]
+    assert.match(interaction, /background-color:\s*#fff !important/)
+    assert.doesNotMatch(interaction, /background:|background-image:/)
 })
 
 test('backgrounds: a clear element keeps its transparency even when its border is blackened', () => {
@@ -898,7 +943,7 @@ test('backgrounds: open shadow roots are walked, painted ones whiten there too',
     pass.scanTree(makeRoot(host, [host]))
     scheduler.runAll()
 
-    assert.deepEqual(recorder.props(inner), { background: '#fff' })
+    assert.deepEqual(recorder.props(inner), { 'background-color': '#fff' })
 })
 
 test('pseudos: a painted accent indicator turns black, not white', () => {
@@ -915,6 +960,71 @@ test('pseudos: a painted accent indicator turns black, not white', () => {
     assert.deepEqual(recorder.props(item), {}) // the item itself stays clear
     assert.equal(item.attrs['data-eink-p'], '1')
     assert.deepEqual(css, ['[data-eink-p="1"]::after{background-color:#000!important}'])
+})
+
+test('pseudos: a dynamically inserted reply toolbar keeps its backing surface white', () => {
+    const { recorder, scheduler, table, pass, css } = borderSetup()
+    const toolbar = el(recorder, 'div', {
+        pseudo: { '::after': style({
+            content: '""', backgroundColor: 'rgb(255, 255, 255)',
+            position: 'absolute', zIndex: '-1', width: '913px', height: '60px',
+            top: '0px', right: '-8px', bottom: '0px', left: '-8px'
+        }) }
+    })
+    table.set(toolbar, style({ position: 'fixed', width: '913px', height: '60px' }))
+    pass.onMutations([{ type: 'childList', addedNodes: [toolbar] }])
+    scheduler.runAll()
+    assert.deepEqual(css, ['[data-eink-p="1"]::after{background-color:#fff!important}'])
+
+    toolbar._pseudo['::after'].backgroundColor = 'rgb(0, 0, 0)'
+    pass.onMutations([{ type: 'attributes', target: toolbar }])
+    scheduler.runAll()
+    assert.equal(css.length, 1)
+})
+
+test('pseudos: only a covering layer behind its positioned host is a backing surface', () => {
+    for (const change of [
+        { host: { position: 'static' } },
+        { pseudo: { position: 'relative' } },
+        { pseudo: { zIndex: 'auto' } },
+        { pseudo: { zIndex: '0' } },
+        { pseudo: { maskImage: 'url("icon.svg")' } },
+        { pseudo: { width: '24px' } },
+        { pseudo: { height: '2px', top: '58px' } },
+        { pseudo: { left: '8px' } }
+    ]) {
+        const { recorder, scheduler, table, pass, css } = borderSetup()
+        const item = el(recorder, 'div', {
+            pseudo: { '::after': style({
+                content: '""', backgroundColor: 'rgb(11, 87, 208)',
+                position: 'absolute', zIndex: '-1', width: '913px', height: '60px',
+                top: '0px', right: '-8px', bottom: '0px', left: '-8px',
+                ...change.pseudo
+            }) }
+        })
+        table.set(item, style({ position: 'relative', width: '913px', height: '60px', ...change.host }))
+        pass.scanTree(item)
+        scheduler.runAll()
+        assert.deepEqual(css, ['[data-eink-p="1"]::after{background-color:#000!important}'], JSON.stringify(change))
+    }
+})
+
+test('pseudos: a class change from an indicator to a backing surface replaces the black rule', () => {
+    const { recorder, scheduler, table, pass, css } = borderSetup()
+    const pseudo = style({
+        content: '""', backgroundColor: 'rgb(11, 87, 208)',
+        position: 'absolute', zIndex: '-1', width: '100px', height: '2px',
+        top: '58px', right: '0px', bottom: '0px', left: '0px'
+    })
+    const item = el(recorder, 'div', { pseudo: { '::after': pseudo } })
+    table.set(item, style({ position: 'relative', width: '100px', height: '60px' }))
+    pass.scanTree(item)
+    scheduler.runAll()
+    assert.deepEqual(css, ['[data-eink-p="1"]::after{background-color:#000!important}'])
+    Object.assign(pseudo, { height: '60px', top: '0px' })
+    pass.onMutations([{ type: 'attributes', target: item }])
+    scheduler.runAll()
+    assert.equal(css[1], '[data-eink-p="1"]::after{background-color:#fff!important}')
 })
 
 test('pseudos: a background-image (photo or gradient) never gets a color', () => {
@@ -1092,7 +1202,7 @@ test('class churn: newly painted elements whiten, un-painted ones drop the stale
     table.set(box, style({ backgroundColor: 'rgb(13, 17, 23)' }))
     pass.scanTree(makeRoot(box, [box]))
     scheduler.runAll()
-    assert.deepEqual(recorder.props(box), { background: '#fff' })
+    assert.deepEqual(recorder.props(box), { 'background-color': '#fff' })
 
     // theme toggle: the same element goes back to transparent — the stale
     // inline white must be removed, not frozen in place
@@ -1100,7 +1210,7 @@ test('class churn: newly painted elements whiten, un-painted ones drop the stale
     pass.onMutations([{ type: 'attributes', target: box, addedNodes: [] }])
     scheduler.runAll()
     assert.deepEqual(recorder.props(box), {})
-    assert.ok(recorder.removals().some(r => r[1] === box && r[2] === 'background'))
+    assert.ok(recorder.removals().some(r => r[1] === box && r[2] === 'background-color'))
 })
 
 test('form change: a sibling painted by :checked after load is re-read', () => {
@@ -1116,7 +1226,7 @@ test('form change: a sibling painted by :checked after load is re-read', () => {
     table.set(label, style({ backgroundColor: 'rgb(13, 17, 23)' }))
     pass.applyFormChange(input)
     scheduler.runAll()
-    assert.deepEqual(recorder.props(label), { background: '#fff' })
+    assert.deepEqual(recorder.props(label), { 'background-color': '#fff' })
 })
 
 test('pseudos: an indicator un-painted by a class change gets a reset rule', () => {

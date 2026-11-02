@@ -75,9 +75,8 @@ const RECHECK_MAX_MS = 2000 // never wait longer, even for long transitions
 // are deliberately NOT blanket-forced: an element the site left transparent
 // stays transparent, so layered/glass designs keep their look — what shows
 // through is an ancestor that painted something (whitened by the pass
-// below) or the white root. The pass writes `background: #fff` per element
-// where the element painted a color, image or gradient; the shorthand
-// clears those, so nothing dark can sit behind the forced black text;
+// below) or the white root. The pass whitens background colors and removes
+// gradients while preserving URL images used by toolbar icons;
 // <img> media keeps its colors. The :hover/:focus/:focus-visible/:active
 // rule is the other blanket background: interaction states are exactly when
 // a site paints its own background (the classic dark a:hover), the one-shot
@@ -85,7 +84,7 @@ const RECHECK_MAX_MS = 2000 // never wait longer, even for long transitions
 // still go white the instant it paints — black text on a dark hover paint
 // is the failure this rule prevents. The ::before/::after rule forces only
 // the text: pseudo backgrounds are handled per element by the pass, because
-// their paints are graphics (GitHub's selected-tab underline, badges) —
+// their paints include graphics (selected-tab underlines) and backing surfaces —
 // blanketing them white erased accent indicators against the white page
 // (the missing nav underline on github.com). Selection and scrollbars join
 // the forced black-and-white palette — a mode that recolors everything else
@@ -113,7 +112,7 @@ html { color-scheme: light !important; scrollbar-color: #000 #fff !important; ba
 *:not(#eink):not(#eink):not(#eink):focus,
 *:not(#eink):not(#eink):not(#eink):focus-visible,
 *:not(#eink):not(#eink):not(#eink):active {
-  background: #fff !important;
+  background-color: #fff !important;
 }
 *:not(#eink):not(#eink):not(#eink)::placeholder {
   color: #000 !important;
@@ -128,13 +127,13 @@ html { color-scheme: light !important; scrollbar-color: #000 #fff !important; ba
 
 // Mode B backgrounds, borders and shadows: read each element once and write
 // only where something actually paints. A painted background — any color
-// with alpha, or any image/gradient — becomes flat white; the shorthand also
-// clears images and gradients, so nothing dark can sit behind the forced
-// black text. A fully transparent element is left clear: it shows an
+// with alpha, or any image/gradient — gets a white background color. URL
+// images stay visible; gradients are cleared so black text stays readable.
+// A fully transparent element is left clear: it shows an
 // ancestor's whitened surface or the white root, and layered designs keep
-// their look. Pseudo-elements get the same per-paint read: their paints are
-// graphics (selected-tab underlines, badges), so an opaque solid color turns
-// black like a border and stays visible on the white page — blanketing them
+// their look. Pseudo-elements get the same per-paint read: covering layers
+// behind content become white surfaces; graphics (underlines, badges) turn
+// black like borders and stay visible on the white page — blanketing them
 // white erased GitHub's accent underline. Anything fainter than half-opaque
 // is a wash the site never really set and gets nothing; a pseudo
 // background-image (gradient, photo, icon) is the site's own paint and never
@@ -271,7 +270,16 @@ function createContrastPass(C, { styles, schedule, applyCss = () => {}, batchSiz
                     // solid black box over an element that had none.
                     const c = C.parseColor(pcs.backgroundColor)
                     if (!c || c.a < OPAQUE) continue
-                    pseudoPaints.push([pseudo, '#000'])
+                    const hostWidth = parseFloat(cs.width)
+                    const hostHeight = parseFloat(cs.height)
+                    // A full layer behind host content supplies its background surface.
+                    const backdrop = ['relative', 'absolute', 'fixed', 'sticky'].includes(cs.position)
+                        && pcs.position === 'absolute' && Number(pcs.zIndex) < 0
+                        && (!pcs.maskImage || pcs.maskImage === 'none')
+                        && hostWidth > 0 && hostHeight > 0
+                        && parseFloat(pcs.width) >= hostWidth && parseFloat(pcs.height) >= hostHeight
+                        && ['top', 'right', 'bottom', 'left'].every(side => parseFloat(pcs[side]) <= 0)
+                    pseudoPaints.push([pseudo, backdrop ? '#fff' : '#000'])
                 }
             }
             const id = el.getAttribute('data-eink-p')
@@ -280,7 +288,10 @@ function createContrastPass(C, { styles, schedule, applyCss = () => {}, batchSiz
             // applyWrites must be able to drop their stale inline values
             if (!painted && !width && !shadow && !textWrites.length && !pseudoPaints.length && !hasRules && !written.has(el)) continue
             const writes = [...textWrites]
-            if (painted) writes.push(['background', '#fff'])
+            if (painted) writes.push(['background-color', '#fff'])
+            if (cs.backgroundImage && cs.backgroundImage !== 'none' && !cs.backgroundImage.includes('url(')) {
+                writes.push(['background-image', 'none'])
+            }
             if (width) {
                 for (const side of BORDER_SIDES) {
                     const c = C.parseColor(cs['border' + side + 'Color'])
