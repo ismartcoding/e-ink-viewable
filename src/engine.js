@@ -8,21 +8,17 @@
 // elements (tests/engine.test.js).
 //
 // Contract:
-// - computed styles are read for a whole batch before any style is written
-//   (mixing the two forces a style recalc per element and janks the page),
+// - owned inline paints are restored for the whole batch before sampling;
+//   all computed styles are then read before applying any conversion,
 // - elements are processed once each, in animation-frame batches,
 // - over a background image the site's own text/border/svg colors are kept —
 //   only opaque dark backgrounds are rewritten,
 // - the mutation path watches added nodes and class changes only (never
 //   style/data-eink-p), so our own writes can never feed back into it,
-// - re-plans (hover, class changes, form state) write only values that differ
-//   from what the engine already wrote: an already-correct re-plan costs one
-//   computed-style read and zero style invalidations,
-// - a CSS transition hides its destination from computed styles — a pass that
-//   runs at transition start reads the old color. Transitioning elements get
-//   exactly one re-check after the transition ends; the inline write that
-//   lands then locks the color, so later transitions of that property can
-//   never race again.
+// - re-plans restore owned inline values in a batch before sampling source
+//   styles, then replace the conversion for the current state,
+// - transitions on untouched source colors get one delayed re-check;
+//   owned inline paints are sampled with transitions paused.
 
 const SKIP_TAGS = new Set([
     'head', 'script', 'style', 'link', 'meta', 'title', 'base', 'noscript',
@@ -413,7 +409,7 @@ function createEngine(C, { styles, schedule, applyCss = () => {}, batchSize = 30
     const force = new WeakSet()     // re-plan even though already processed
     const attrDirty = new WeakSet() // class changed: expand subtree when the node's own plan changes
     const bgKind = new WeakMap() // element → 'image' | 'dark' | 'light' | null
-    const written = new WeakMap()   // element → Map(property → value we wrote)
+    const written = new WeakMap()   // element → Map(property → original and converted inline paint)
     const pseudoCss = new Map()     // 'id|::pseudo' → rule text already emitted
     const recheckArmed = new WeakSet() // elements with a pending or done re-check
     const recheckEls = new Set()    // elements waiting for their re-check tick
@@ -577,24 +573,42 @@ function createEngine(C, { styles, schedule, applyCss = () => {}, batchSize = 30
         return isNaN(n) ? 0 : n * 1000
     }
 
-    // Write a plan, skipping values the engine already wrote to this
-    // element. Every skip is a style invalidation the page doesn't pay:
-    // re-plans run on every hover and class churn, and most change nothing.
-    function applyWrites(el, writes) {
-        let map = written.get(el)
-        let changed = false
-        for (const [prop, value] of writes) {
-            if (map && map.get(prop) === value) continue
-            el.style.setProperty(prop, value, 'important')
-            if (!map) {
-                map = new Map()
-                written.set(el, map)
+    function restoreInlinePaints(els) {
+        const transitions = []
+        for (const el of els) {
+            const previous = written.get(el)
+            if (!previous) continue
+            transitions.push([el, el.style.getPropertyValue('transition-property'), el.style.getPropertyPriority('transition-property')])
+            el.style.setProperty('transition-property', 'none', 'important')
+            for (const [prop, original] of previous) {
+                if (original.value) el.style.setProperty(prop, original.value, original.priority)
+                else el.style.removeProperty(prop)
             }
-            map.set(prop, value)
-            // the stale-value race this element was armed against is fixed now
-            recheckArmed.delete(el)
-            changed = true
         }
+        return () => {
+            for (const [el, value, priority] of transitions) {
+                if (value) el.style.setProperty('transition-property', value, priority)
+                else el.style.removeProperty('transition-property')
+            }
+        }
+    }
+
+    function applyWrites(el, writes) {
+        const previous = written.get(el)
+        const next = new Map()
+        let changed = (previous?.size || 0) !== writes.length
+        for (const [prop, value] of writes) {
+            const original = previous?.get(prop) || {
+                value: el.style.getPropertyValue(prop),
+                priority: el.style.getPropertyPriority(prop)
+            }
+            if (original.converted !== value) changed = true
+            next.set(prop, { ...original, converted: value })
+            el.style.setProperty(prop, value, 'important')
+        }
+        if (next.size) written.set(el, next)
+        else written.delete(el)
+        if (changed && writes.length) recheckArmed.delete(el)
         return changed
     }
 
@@ -635,6 +649,7 @@ function createEngine(C, { styles, schedule, applyCss = () => {}, batchSize = 30
         // resolution, then planning — no writes until every read is done.
         // Transitions are scanned for forced elements only: they are the
         // re-plans that can run during a transition.
+        const restoreTransitions = restoreInlinePaints(batch.map(([el]) => el))
         const plans = []
         const pseudoPlans = []
         for (const [el, forced, wasAttrDirty] of batch) {
@@ -671,7 +686,7 @@ function createEngine(C, { styles, schedule, applyCss = () => {}, batchSize = 30
         // pseudo-elements (they cannot take inline styles). A class-changed
         // node whose own colors changed also restyled its descendants via
         // inheritance — re-plan the subtree; class churn that changed nothing
-        // stops here, one read per node and no writes.
+        // stops here without walking descendants.
         let recheckMs = 0
         const recheckCandidates = []
         for (const p of plans) {
@@ -700,6 +715,7 @@ function createEngine(C, { styles, schedule, applyCss = () => {}, batchSize = 30
             cssText += rule
         }
         if (cssText) applyCss(cssText)
+        restoreTransitions()
 
         if (queue.size) schedule(drain)
         else scheduled = false
@@ -758,7 +774,7 @@ function createEngine(C, { styles, schedule, applyCss = () => {}, batchSize = 30
     // A class flipped on an existing node — theme toggles, tab scripts,
     // framework re-renders. Only the node itself is re-planned here; its
     // subtree joins when the node's own colors changed (the theme-toggle
-    // shape), so layout-class churn costs one read and no writes.
+    // shape), so layout-class churn does not walk descendants.
     function markAttrChange(el) {
         if (!el || el.nodeType !== 1 || skip(el)) return
         force.add(el)
@@ -801,6 +817,7 @@ function createEngine(C, { styles, schedule, applyCss = () => {}, batchSize = 30
     // then write. Hover chains only — capped at MAX_HOVER_CHAIN; anything
     // tree-sized goes through the queue instead so it stays batched.
     function replanList(els) {
+        const restoreTransitions = restoreInlinePaints(els)
         const plans = []
         for (const el of els) {
             const cs = styles(el)
@@ -813,6 +830,7 @@ function createEngine(C, { styles, schedule, applyCss = () => {}, batchSize = 30
             applyWrites(el, writes)
             if (endMs > maxEnd) maxEnd = endMs
         }
+        restoreTransitions()
         if (maxEnd > 0) armRecheck(plans.map(([el]) => el), maxEnd)
     }
 

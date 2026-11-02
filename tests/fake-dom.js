@@ -21,6 +21,7 @@ function createRecorder() {
         // opts: { parent, contentEditable, ownerSvg, shadowRoot,
         //         pseudo: {'::before': {...}, '::after': {...}} }
         el(tag, opts = {}) {
+            const inline = new Map()
             const el = {
                 nodeType: 1,
                 tagName: tag.toUpperCase(),
@@ -28,10 +29,14 @@ function createRecorder() {
                 ownerSVGElement: opts.ownerSvg || null,
                 isContentEditable: !!opts.contentEditable,
                 style: {
-                    setProperty(prop, value) {
+                    getPropertyValue(prop) { return inline.get(prop)?.value || '' },
+                    getPropertyPriority(prop) { return inline.get(prop)?.priority || '' },
+                    setProperty(prop, value, priority = '') {
+                        inline.set(prop, { value, priority })
                         log.push(['write', el, prop, value])
                     },
                     removeProperty(prop) {
+                        inline.delete(prop)
                         log.push(['remove', el, prop])
                     }
                 },

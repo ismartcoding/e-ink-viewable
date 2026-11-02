@@ -641,7 +641,72 @@ test('class change: churn with no color change neither writes nor expands', () =
     assert.equal(recorder.reads().length, readsBefore + 3)
 })
 
-test('perf lock: re-plans with unchanged values write nothing new', () => {
+test('Comfort: deselecting a menu restores the source background and text despite inline overrides', () => {
+    const { recorder, engine, scheduler, table } = setup()
+    const item = el(recorder, 'button')
+    let selected = true
+    table.set(item, style())
+    Object.defineProperties(table.get(item), {
+        backgroundColor: { get: () => item.style.getPropertyValue('background-color') || (selected ? 'rgb(20, 20, 20)' : 'rgba(0, 0, 0, 0)') },
+        color: { get: () => item.style.getPropertyValue('color') || (selected ? 'rgb(255, 255, 255)' : 'rgb(110, 115, 120)') }
+    })
+    engine.enqueueTree(item)
+    scheduler.runAll()
+    assert.deepEqual(recorder.props(item), { 'background-color': '#fff', color: '#000' })
+    selected = false
+    engine.enqueueMutations([{ type: 'attributes', target: item }])
+    scheduler.runAll()
+    assert.deepEqual(recorder.props(item), {})
+    assert.equal(table.get(item).backgroundColor, 'rgba(0, 0, 0, 0)')
+    assert.equal(table.get(item).color, 'rgb(110, 115, 120)')
+})
+
+test('Comfort: switching to an image restores an authored inline value and its priority', () => {
+    const { recorder, engine, scheduler, table } = setup()
+    const item = el(recorder, 'button')
+    item.style.setProperty('color', 'rgb(240, 240, 240)', 'important')
+    let onImage = false
+    const source = style()
+    Object.defineProperties(source, {
+        backgroundImage: { get: () => onImage ? 'url("banner.png")' : 'none' },
+        backgroundColor: { get: () => item.style.getPropertyValue('background-color') || (onImage ? 'rgba(0, 0, 0, 0)' : 'rgb(20, 20, 20)') },
+        color: { get: () => item.style.getPropertyValue('color') }
+    })
+    table.set(item, source)
+    engine.enqueueTree(item)
+    scheduler.runAll()
+    assert.equal(item.style.getPropertyValue('color'), '#000')
+    onImage = true
+    engine.applyPointerTarget(item)
+    assert.deepEqual(recorder.props(item), { color: 'rgb(240, 240, 240)' })
+    assert.equal(item.style.getPropertyPriority('color'), 'important')
+})
+
+test('Comfort: source sampling restores the whole batch before reading any converted node', () => {
+    const { recorder, engine, scheduler, table } = setup()
+    const nodes = [el(recorder, 'button'), el(recorder, 'button')]
+    for (const item of nodes) {
+        item.style.setProperty('transition-property', 'background-color', 'important')
+        table.set(item, style({ backgroundColor: 'rgb(20, 20, 20)' }))
+        engine.enqueue(item)
+    }
+    scheduler.runAll()
+    const start = recorder.log.length
+    engine.enqueueMutations(nodes.map(target => ({ type: 'attributes', target })))
+    scheduler.runAll()
+    const log = recorder.log.slice(start)
+    const firstRead = log.findIndex(e => e[0] === 'read')
+    const lastRead = log.findLastIndex(e => e[0] === 'read')
+    assert.equal(log.slice(0, firstRead).filter(e => e[0] === 'remove' && e[2] === 'background-color').length, 2)
+    assert.ok(log.slice(firstRead, lastRead + 1).every(e => e[0] === 'read'))
+    assert.equal(log.slice(lastRead + 1).filter(e => e[0] === 'write' && e[2] === 'background-color').length, 2)
+    for (const item of nodes) {
+        assert.equal(item.style.getPropertyValue('transition-property'), 'background-color')
+        assert.equal(item.style.getPropertyPriority('transition-property'), 'important')
+    }
+})
+
+test('source resampling restores only owned paints and reapplies the same conversion in one read', () => {
     const { recorder, engine, scheduler, table } = setup()
     const box = el(recorder, 'div')
     table.set(box, style({ backgroundColor: 'rgb(13, 17, 23)', color: 'rgb(255, 255, 255)' }))
@@ -650,8 +715,12 @@ test('perf lock: re-plans with unchanged values write nothing new', () => {
     scheduler.runAll()
     assert.equal(recorder.writes().length, 2)
 
-    engine.applyPointerTarget(box) // same values again
-    assert.equal(recorder.writes().length, 2)
+    const reads = recorder.reads().length
+    engine.applyPointerTarget(box)
+    assert.deepEqual(recorder.props(box), { 'background-color': '#fff', color: '#000' })
+    assert.equal(recorder.reads().length, reads + 1)
+    assert.equal(recorder.writes().length, 5)
+    assert.equal(recorder.removals().length, 3)
 })
 
 test('perf lock: an unchanged pseudo rule is not emitted twice', () => {

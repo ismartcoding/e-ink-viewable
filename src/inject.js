@@ -41,6 +41,8 @@
             const onPointer = event => engine.applyPointerTarget(event.target)
             document.addEventListener('mouseover', onPointer, true)
             document.addEventListener('focusin', onPointer, true)
+            document.addEventListener('mouseout', onPointer, true)
+            document.addEventListener('focusout', onPointer, true)
             // Checkbox/radio/select commits restyle siblings (input:checked +
             // label) that neither the class observer nor the pointer sees.
             document.addEventListener('change', event => engine.applyFormChange(event.target), true)
